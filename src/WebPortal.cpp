@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_random.h>
+#include <esp_wifi.h>
 #include <time.h>
 
 #include "WebPortalPages.h"
@@ -83,10 +84,31 @@ static bool lastWifiConnectedState = false;
 // The ESP32 doesn't always recover from every disconnect on its own (e.g. an
 // AP-side CCMP replay rejection can drop the driver to a bare "INIT" state
 // that a soft WiFi.reconnect() won't reliably clear) - so once WiFi has been
-// confirmed working, periodically re-issue a full WiFi.begin() while
-// disconnected, rather than only reacting to the initial connect.
+// confirmed working, re-issue a full WiFi.begin() while disconnected.
+//
+// Retries back off exponentially. The core's own auto-reconnect is disabled
+// because it retries instantly after every failure, which together with a
+// fixed-interval begin() hammered the AP with association attempts for as
+// long as an outage lasted - enough for many APs to temporarily block the
+// client while every other device stays connected.
 static uint32_t lastReconnectAttemptMs = 0;
-static const uint32_t RECONNECT_INTERVAL_MS = 30000;
+static uint32_t reconnectDelayMs = 0;
+static uint32_t disconnectedSinceMs = 0;  // when the current outage started
+static uint32_t lastRadioResetMs = 0;
+static const uint32_t RECONNECT_FIRST_DELAY_MS = 1000;   // quick retry for a one-off blip
+static const uint32_t RECONNECT_MIN_DELAY_MS = 15000;    // long enough for scan+auth+DHCP to finish
+static const uint32_t RECONNECT_MAX_DELAY_MS = 60000;
+// If still down after this long, power-cycle the WiFi driver entirely, in
+// case it is wedged in a state that begin() alone doesn't clear.
+static const uint32_t RADIO_RESET_AFTER_MS = 10UL * 60UL * 1000UL;
+
+// ===================== WiFi diagnostics =====================
+// Exposed via metrics and the status page so drops can be diagnosed after the
+// fact. wifiLastDisconnectReason is written from the WiFi event task.
+static volatile uint8_t wifiLastDisconnectReason = 0;
+static uint32_t wifiDropCount = 0;        // connected -> disconnected edges
+static uint32_t wifiReconnectAttempts = 0;
+static uint32_t wifiRadioResetCount = 0;
 
 // ===================== Pending reboot =====================
 static bool rebootPending = false;
@@ -157,11 +179,48 @@ static String renderPage(const char *pageProgmem) {
 
 // ===================== WiFi state machine =====================
 
-// Connects to previously-confirmed STA credentials, enables the core's own
-// auto-reconnect as a first line of defense, and marks the retry clock so
-// serviceStaReconnect() doesn't immediately pile on another attempt.
+// disconnectReasonName() is unsafe for 0, which is what we hold before the
+// first disconnect event.
+static const char *reasonName(uint8_t reason) {
+  return reason ? WiFi.disconnectReasonName((wifi_err_reason_t)reason) : "none";
+}
+
+static void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  if (event != ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    return;
+  }
+  uint8_t reason = info.wifi_sta_disconnected.reason;
+  // ASSOC_LEAVE is our own WiFi.disconnect() before a retry - keep the
+  // reason that actually caused the outage instead.
+  if (reason != WIFI_REASON_ASSOC_LEAVE) {
+    wifiLastDisconnectReason = reason;
+  }
+}
+
+// STA settings applied before every connect. Re-applied each time because a
+// radio reset (WIFI_OFF) restores the driver defaults.
+static void applyStaRadioConfig() {
+  WiFi.setAutoReconnect(false); // serviceStaReconnect() owns retry pacing
+  // Modem sleep makes the STA skip beacons; with some APs that shows up as
+  // beacon-timeout disconnects. This device is mains powered.
+  WiFi.setSleep(false);
+  // Default fast scan joins the first AP found with this SSID, not the
+  // strongest - matters with mesh nodes / multiple APs.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  // The C6 defaults to 802.11ax (WiFi 6), which has known interop problems
+  // with some APs. This device needs a few hundred bytes a minute, so b/g/n
+  // costs nothing.
+  esp_err_t err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  if (err != ESP_OK) {
+    Serial.printf("WiFi: set protocol failed: %s\n", esp_err_to_name(err));
+  }
+}
+
+// Connects to previously-confirmed STA credentials and marks the retry clock
+// so serviceStaReconnect() doesn't immediately pile on another attempt.
 static void beginStaConnect(const String &ssid, const String &pass) {
-  WiFi.setAutoReconnect(true);
+  applyStaRadioConfig();
   WiFi.begin(ssid.c_str(), pass.c_str());
   lastReconnectAttemptMs = millis();
 }
@@ -173,6 +232,7 @@ static void beginWifiTest(const String &ssid, const String &pass) {
   wifiTestStartMs = millis();
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID); // re-assert AP so the settings page stays reachable during the test
+  applyStaRadioConfig();
   WiFi.begin(pendingTestSsid.c_str(), pendingTestPass.c_str());
 }
 
@@ -216,10 +276,20 @@ static void serviceWifiConnectedEdge() {
   lastWifiConnectedState = nowConnected;
   wifiConnected = nowConnected;
   if (nowConnected) {
-    Serial.printf("WiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("WiFi connected, IP: %s, BSSID: %s, channel: %ld, RSSI: %d dBm\n",
+                  WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(), (long)WiFi.channel(),
+                  (int)WiFi.RSSI());
     configTzTime(TZ_INFO, NTP_SERVER);
+    disconnectedSinceMs = 0;
   } else {
-    Serial.println("WiFi disconnected");
+    wifiDropCount++;
+    disconnectedSinceMs = millis();
+    // Retry quickly once, then back off - see serviceStaReconnect().
+    lastReconnectAttemptMs = millis();
+    reconnectDelayMs = RECONNECT_FIRST_DELAY_MS;
+    uint8_t reason = wifiLastDisconnectReason;
+    Serial.printf("WiFi disconnected, reason %u (%s)\n", reason,
+                  reasonName(reason));
   }
 }
 
@@ -232,11 +302,35 @@ static void serviceStaReconnect() {
   if (WiFi.status() == WL_CONNECTED) {
     return;
   }
-  if (millis() - lastReconnectAttemptMs < RECONNECT_INTERVAL_MS) {
+  uint32_t now = millis();
+  if (disconnectedSinceMs == 0) {
+    // Never connected since boot - the initial begin() is in flight.
+    disconnectedSinceMs = now;
+    reconnectDelayMs = RECONNECT_MIN_DELAY_MS;
+  }
+  if (now - lastReconnectAttemptMs < reconnectDelayMs) {
     return;
   }
-  Serial.println("WiFi still disconnected - retrying...");
-  WiFi.disconnect();
+
+  wifiReconnectAttempts++;
+  reconnectDelayMs = reconnectDelayMs < RECONNECT_MIN_DELAY_MS ? RECONNECT_MIN_DELAY_MS
+                                                                : min(reconnectDelayMs * 2, RECONNECT_MAX_DELAY_MS);
+  uint8_t reason = wifiLastDisconnectReason;
+  bool resetRadio = now - disconnectedSinceMs > RADIO_RESET_AFTER_MS &&
+                    (lastRadioResetMs == 0 || now - lastRadioResetMs > RADIO_RESET_AFTER_MS);
+  if (resetRadio) {
+    Serial.printf("WiFi down %lus (last reason %u: %s) - resetting WiFi driver\n",
+                  (unsigned long)((now - disconnectedSinceMs) / 1000), reason,
+                  reasonName(reason));
+    wifiRadioResetCount++;
+    lastRadioResetMs = now;
+    WiFi.mode(WIFI_OFF);
+    WiFi.mode(WIFI_STA);
+  } else {
+    Serial.printf("WiFi still disconnected (last reason %u: %s) - retrying, next in %lus\n", reason,
+                  reasonName(reason), (unsigned long)(reconnectDelayMs / 1000));
+    WiFi.disconnect();
+  }
   beginStaConnect(savedStaSsid, savedStaPass);
 }
 
@@ -319,7 +413,9 @@ static void handleStatus(AsyncWebServerRequest *request) {
   char radio[320];
   formatRadioDiagnostics(radio, sizeof(radio));
 
-  char body[2048];
+  uint8_t lastReason = wifiLastDisconnectReason;
+
+  char body[2304];
   snprintf(body, sizeof(body),
            "{\"wifiConnected\":%s,\"apActive\":%s,\"staSsid\":\"%s\",\"staIp\":\"%s\","
            "\"apIp\":\"%s\","
@@ -328,14 +424,19 @@ static void handleStatus(AsyncWebServerRequest *request) {
            "\"isFilling\":%s,\"fillingPaused\":%s,\"lastHeardSecsAgo\":%ld,"
            "\"carbonHost\":\"%s\",\"carbonPort\":%u,\"uptimeMs\":%lu,"
            "\"touchPads\":%s,\"touchDelta\":%d,\"touchI2cRecoveries\":%lu,"
-           "\"resetReason\":\"%s\",\"restartCause\":\"%s\",\"radio\":%s}",
+           "\"resetReason\":\"%s\",\"restartCause\":\"%s\",\"radio\":%s,"
+           "\"wifiRssi\":%d,\"wifiDrops\":%lu,\"wifiReconnectAttempts\":%lu,"
+           "\"wifiRadioResets\":%lu,\"wifiLastReason\":\"%u %s\"}",
            wifiConnected ? "true" : "false", apActive ? "true" : "false", jsonEscape(staSsid).c_str(),
            staIp.c_str(), apIp.c_str(), wifiTestStateName(), sensorWaterLevel, sensorVoltage, sensorPercentage,
            getPreferredWaterLevel(), getFreezeProtectState() ? "true" : "false", isFilling ? "true" : "false",
            fillingPaused ? "true" : "false", lastHeardSecsAgo, jsonEscape(carbonHost).c_str(), carbonPort,
            (unsigned long)millis(), touchPads, (int)getTouchTouchDelta(),
            (unsigned long)getTouchI2cRecoveryCount(), resetReasonName(bootResetReason),
-           restartCauseName(bootRestartCause), radio);
+           restartCauseName(bootRestartCause), radio, wifiConnected ? (int)WiFi.RSSI() : 0,
+           (unsigned long)wifiDropCount, (unsigned long)wifiReconnectAttempts,
+           (unsigned long)wifiRadioResetCount, lastReason,
+           reasonName(lastReason));
   request->send(200, "application/json", body);
 }
 
@@ -423,6 +524,7 @@ void begin() {
   carbonPort = prefs.getUShort("carbon_port", CARBON_CACHE_PORT_DEFAULT);
 
   registerRoutes();
+  WiFi.onEvent(onWifiEvent);
 
   if (apConfirmed && savedStaSsid.length() > 0) {
     WiFi.mode(WIFI_STA);
@@ -449,6 +551,11 @@ void poll() {
 String getCarbonHost() { return carbonHost; }
 
 uint16_t getCarbonPort() { return carbonPort; }
+
+uint32_t getWifiDropCount() { return wifiDropCount; }
+uint32_t getWifiReconnectAttempts() { return wifiReconnectAttempts; }
+uint32_t getWifiRadioResetCount() { return wifiRadioResetCount; }
+uint8_t getWifiLastDisconnectReason() { return wifiLastDisconnectReason; }
 
 void setCarbonConfig(const String &host, uint16_t port) {
   carbonHost = host;

@@ -43,11 +43,11 @@ WiFiClient metricsClient;
 
 // Everything below runs on the main loop, so it must never block for long:
 // a stalled loop drops MPR121 samples and makes touches unresponsive.
-// The default WiFiClient connect timeout is 3s and updateMetrics() sends 7
-// metrics, so an unreachable carbon host used to be able to block for >20s.
+// The default WiFiClient connect timeout is 3s and updateMetrics() sends
+// ~20 metrics, so an unreachable carbon host used to be able to block for >1min.
 static const int32_t METRIC_CONNECT_TIMEOUT_MS = 300;
 // After a failed connect, don't try again until this long has passed. Without
-// it every updateMetrics() cycle pays the timeout on all 7 metrics.
+// it every updateMetrics() cycle pays the connect timeout.
 static const uint32_t METRIC_RETRY_BACKOFF_MS = 60000;
 static uint32_t metricNextConnectAttemptMs = 0;
 
@@ -941,6 +941,14 @@ void updateMetrics() {
   sendMetric("autofill.controller.radio.opmode", (float)rfmSnapOpMode);
   sendMetric("autofill.controller.radio.irqflags1", (float)rfmSnapIrqFlags1);
   sendMetric("autofill.controller.radio.irqflags2", (float)rfmSnapIrqFlags2);
+  // WiFi health. Counters are since boot; graph drops/reconnect_attempts to
+  // see outages, last_disconnect_reason to see why (ESP-IDF wifi_err_reason_t).
+  sendMetric("autofill.controller.wifi.rssi", (float)WiFi.RSSI());
+  sendMetric("autofill.controller.wifi.channel", (float)WiFi.channel());
+  sendMetric("autofill.controller.wifi.drops", (float)WebPortal::getWifiDropCount());
+  sendMetric("autofill.controller.wifi.reconnect_attempts", (float)WebPortal::getWifiReconnectAttempts());
+  sendMetric("autofill.controller.wifi.radio_resets", (float)WebPortal::getWifiRadioResetCount());
+  sendMetric("autofill.controller.wifi.last_disconnect_reason", (float)WebPortal::getWifiLastDisconnectReason());
 }
 
 // Polls IRQFLAGS2's PayloadReady bit instead of using DIO0, since that pin

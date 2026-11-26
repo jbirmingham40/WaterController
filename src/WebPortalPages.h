@@ -70,6 +70,7 @@ static const char SETTINGS_PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 
 <div class="card">
 <div class="row"><span>WiFi</span><span class="v" id="s-wifi">-</span></div>
+<div class="row"><span>WiFi drops</span><span class="v" id="s-wifidrops">-</span></div>
 <div class="row"><span>Access point</span><span class="v" id="s-ap">-</span></div>
 <div class="row"><span>Tank level</span><span class="v" id="s-level">-</span></div>
 <div class="row"><span>Battery</span><span class="v" id="s-batt">-</span></div>
@@ -170,7 +171,8 @@ function refresh(){
     return r.json();
   }).then(function(j){
     if (!j) return;
-    document.getElementById('s-wifi').textContent = j.wifiConnected ? j.staSsid : 'disconnected';
+    document.getElementById('s-wifi').textContent = j.wifiConnected ? j.staSsid + ' (' + j.wifiRssi + ' dBm)' : 'disconnected';
+    document.getElementById('s-wifidrops').textContent = j.wifiDrops + (j.wifiDrops ? ' (last: ' + j.wifiLastReason + ')' : '');
     document.getElementById('s-ap').textContent = j.apActive ? 'broadcasting' : 'off';
     document.getElementById('s-level').textContent = j.sensorWaterLevel >= 0 ? j.sensorWaterLevel.toFixed(1) + '" (' + j.sensorPercentage.toFixed(0) + '%)' : 'unknown';
     document.getElementById('s-batt').textContent = j.sensorVoltage >= 0 ? j.sensorVoltage.toFixed(2) + 'V' : 'unknown';
